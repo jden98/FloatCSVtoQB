@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import traceback
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from win32com.client import Dispatch
@@ -16,11 +17,53 @@ import QBComTypes as qb
 def Error(message: str):
     """Log errors to stderr with traceback."""
     click.secho(f"Error: {message}", fg='red', err=True)
-    if click.get_current_context().params['debug']:
+    context = click.get_current_context(silent=True)
+    if context and context.params.get('debug') and sys.exc_info()[0] is not None:
         click.secho(traceback.format_exc(), fg='red', err=True)
 
 def KeysLower(inDict: dict) -> dict:
     return {k.lower(): KeysLower(v) if isinstance(v, dict) else v for k, v in inDict.items()}
+
+
+class CSVTransaction(dict):
+    def __init__(self, values: dict, line: int):
+        super().__init__(values)
+        self.line = line
+
+
+def DescribeTransaction(trans: CSVTransaction, reimbursement: bool) -> str:
+    vendor = "requester" if reimbursement else "accounting vendor name"
+    date = "expense date" if reimbursement else "transaction date"
+    amount = "subtotal" if reimbursement else "transaction subtotal dollars"
+    total = "total" if reimbursement else "total dollars"
+    return (
+        f"CSV line {trans.line} (record ending line; vendor/requester={trans.get(vendor)!r}, "
+        f"date={trans.get(date)!r}, amount={trans.get(amount)!r}, total={trans.get(total)!r})"
+    )
+
+
+@contextmanager
+def TransactionContext(trans: CSVTransaction, reimbursement: bool):
+    try:
+        yield
+    except Exception as e:
+        raise RuntimeError(f"{DescribeTransaction(trans, reimbursement)}: {e}") from e
+
+
+def ParseNumber(trans: dict, field: str):
+    value = trans.get(field, 0)
+    try:
+        return locale.atof(value)
+    except (ValueError, TypeError) as e:
+        raise type(e)(f"invalid number in {field}: {value!r} ({e})") from e
+
+
+def ParseDate(trans: dict, field: str, date_format: str):
+    value = trans[field]
+    try:
+        return datetime.strptime(value, date_format)
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"invalid {field}: {value!r}; expected format {date_format} ({e})") from e
 
 def LoadListsFromQB(
     sessionManager: qb.IQBSessionManager,
@@ -101,7 +144,7 @@ def VerifyCSVKeys(transactions: list[dict], reimbursement: bool, maxSplits: int 
             missing_keys.append(key)
 
     if missing_keys:
-        Error(f"Missing required keys in CSV: {', '.join(missing_keys)}")
+        Error(f"Missing required keys in CSV header (line 1): {', '.join(missing_keys)}")
         return False
 
     return True
@@ -113,7 +156,11 @@ def PreCheck(
     maxSplits: int | None = None,
 ) -> bool:
     """Pre-check the CSV file for valid accounts and vendors."""
-    validAccounts, validVendors = LoadListsFromQB(sessionManager)
+    click.echo("Loading active QuickBooks accounts and vendors for pre-check...")
+    try:
+        validAccounts, validVendors = LoadListsFromQB(sessionManager)
+    except Exception as e:
+        raise RuntimeError(f"Unable to load QuickBooks accounts and vendors: {e}") from e
 
     good = True
 
@@ -121,52 +168,60 @@ def PreCheck(
     
     # loop through transactions and check for bad accounts and vendors
     for t in transactions:
-        if t[vendorName] not in validVendors:
-            Error(f'Invalid {vendorName}: "{t[vendorName]}"')
-            good = False
-
-        if maxSplits and t['line item 1 amount'] != "": # if the csv has splits, check if this transaction does
-            for i in range(1, maxSplits + 1):
-                if t[f"line item {i} amount"] != "": # the determining factor for whether a split exist is if it has an amount
-                    if t[f"line item {i} gl code id"] not in validAccounts:
-                        Error(f'Invalid gl code id: "{t[f"line item {i} gl code id"]}" in split {i} in transaction for {t[vendorName]}')
-                        good = False
-        else: # this transaction doesn't have splits
-            if t["gl code id"] not in validAccounts:
-                Error(f'Invalid gl code id: {t["gl code id"]} in transaction for {t[vendorName]}')
+        with TransactionContext(t, reimbursement):
+            description = DescribeTransaction(t, reimbursement)
+            if t[vendorName] not in validVendors:
+                Error(f'{description}: invalid {vendorName}: "{t[vendorName]}" (not an active QuickBooks vendor)')
                 good = False
+
+            if maxSplits and t['line item 1 amount'] != "": # if the csv has splits, check if this transaction does
+                for i in range(1, maxSplits + 1):
+                    if t[f"line item {i} amount"] != "": # the determining factor for whether a split exist is if it has an amount
+                        if t[f"line item {i} gl code id"] not in validAccounts:
+                            Error(f'{description}: invalid gl code id: "{t[f"line item {i} gl code id"]}" in split {i} (not an active QuickBooks account)')
+                            good = False
+            else: # this transaction doesn't have splits
+                if t["gl code id"] not in validAccounts:
+                    Error(f'{description}: invalid gl code id: {t["gl code id"]!r} (not an active QuickBooks account)')
+                    good = False
 
     return good
 
 
-def WalkRs(respMsgSet: qb.IMsgSetResponse) -> bool:
+def WalkRs(respMsgSet: qb.IMsgSetResponse, transactions: list[CSVTransaction], reimbursement: bool) -> bool:
     """Walk the response message set."""
     
     Success: bool = True
     if respMsgSet.responseList is None:
+        click.echo("Warning: QuickBooks returned no response list; check QuickBooks before deleting the input file or retrying.", err=True)
         return True
 
+    by_line = {str(trans.line): trans for trans in transactions}
     for resp in respMsgSet.responseList:
-        if resp.StatusCode >0:
-            Error(f"Error: Code:{resp.StatusCode} Severity: {resp.StatusSeverity} Message: {resp.StatusMessage}")
-            Success = False
-        if resp.StatusCode >= 0 and resp.Detail is not None:
-            respType = int(resp.Type.GetValue())
-            if respType == qb.ENResponseType.rtDepositAddRs:
-                depositRet: qb.IDepositRet = qb.IDepositRet(resp.Detail)
-                WalkDepositRet(depositRet, resp.StatusCode, resp.StatusSeverity, resp.StatusMessage)
-            elif respType == qb.ENResponseType.rtCheckAddRs:
-                checkRet: qb.ICheckRet = qb.ICheckRet(resp.Detail)
-                WalkCheckRet(checkRet, resp.StatusCode, resp.StatusSeverity, resp.StatusMessage)
-            elif respType == qb.ENResponseType.rtBillAddRs:
-                billRet: qb.IBillRet = qb.IBillRet(resp.Detail)
-                WalkBillRet(billRet, resp.StatusCode, resp.StatusSeverity, resp.StatusMessage)
-            else:
-                Error(f"Unknown response type {qb.ENResponseType(respType).name}")
+        request_id = str(resp.RequestID)
+        trans = by_line.get(request_id)
+        description = DescribeTransaction(trans, reimbursement) if trans else f"QuickBooks request {request_id!r} (CSV line unavailable)"
+        with TransactionContext(trans, reimbursement) if trans else nullcontext():
+            if resp.StatusCode >0:
+                Error(f"{description}: QuickBooks code {resp.StatusCode}, severity {resp.StatusSeverity}, message: {resp.StatusMessage}")
                 Success = False
+            if resp.StatusCode >= 0 and resp.Detail is not None:
+                respType = int(resp.Type.GetValue())
+                if respType == qb.ENResponseType.rtDepositAddRs:
+                    depositRet: qb.IDepositRet = qb.IDepositRet(resp.Detail)
+                    WalkDepositRet(depositRet, resp.StatusCode, resp.StatusSeverity, resp.StatusMessage, description)
+                elif respType == qb.ENResponseType.rtCheckAddRs:
+                    checkRet: qb.ICheckRet = qb.ICheckRet(resp.Detail)
+                    WalkCheckRet(checkRet, resp.StatusCode, resp.StatusSeverity, resp.StatusMessage, description)
+                elif respType == qb.ENResponseType.rtBillAddRs:
+                    billRet: qb.IBillRet = qb.IBillRet(resp.Detail)
+                    WalkBillRet(billRet, resp.StatusCode, resp.StatusSeverity, resp.StatusMessage, description)
+                else:
+                    Error(f"{description}: unknown response type {qb.ENResponseType(respType).name}")
+                    Success = False
     return Success
 
-def WalkBillRet(billRet: qb.IBillRet, statusCode: int, statusSeverity: str, statusMessage: str) -> None:
+def WalkBillRet(billRet: qb.IBillRet, statusCode: int, statusSeverity: str, statusMessage: str, description: str) -> None:
     """Walk the bill return."""
     if billRet is None:
         return
@@ -190,12 +245,12 @@ def WalkBillRet(billRet: qb.IBillRet, statusCode: int, statusSeverity: str, stat
                 lineMemo = expenseLineRet.Memo.GetValue()
                 lineAmount = expenseLineRet.Amount.GetValue()
                 Error(
-                    f"Error creating Bill {txnDate} {txnToAccount} {txnMemo} {locale.currency(txnTotal, grouping=True)} {lineAccount} "
+                    f"{description}: error creating Bill {txnDate} {txnToAccount} {txnMemo} {locale.currency(txnTotal, grouping=True)} {lineAccount} "
                     f"{lineMemo} {locale.currency(lineAmount, grouping=True)}"
                 )
 
 
-def WalkDepositRet(depositRet: qb.IDepositRet, statusCode: int, statusSeverity: str, statusMessage: str) -> None:
+def WalkDepositRet(depositRet: qb.IDepositRet, statusCode: int, statusSeverity: str, statusMessage: str, description: str) -> None:
     """Walk the deposit return."""
     if depositRet is None:
         return
@@ -218,12 +273,12 @@ def WalkDepositRet(depositRet: qb.IDepositRet, statusCode: int, statusSeverity: 
                 lineMemo = depositLineRet.Memo.GetValue()
                 lineAmount = depositLineRet.Amount.GetValue()
                 Error(
-                    f"Error creating Deposit {txnDate} {txnToAccount} {txnMemo} {locale.currency(txnTotal, grouping=True)} {lineAccount} "
+                    f"{description}: error creating Deposit {txnDate} {txnToAccount} {txnMemo} {locale.currency(txnTotal, grouping=True)} {lineAccount} "
                     f"{lineMemo} {locale.currency(lineAmount, grouping=True)}"
                 )
 
 
-def WalkCheckRet(checkRet: qb.ICheckRet, statusCode: int, statusSeverity: str, statusMessage: str) -> None:
+def WalkCheckRet(checkRet: qb.ICheckRet, statusCode: int, statusSeverity: str, statusMessage: str, description: str) -> None:
     """Walk the check return."""
     if checkRet is None:
         return
@@ -249,7 +304,7 @@ def WalkCheckRet(checkRet: qb.ICheckRet, statusCode: int, statusSeverity: str, s
                 lineMemo = expenseLineRet.Memo.GetValue()
                 lineAmount = expenseLineRet.Amount.GetValue()
                 Error(
-                    f"Error creating Cheque {txnDate} {txnToAccount} {txnMemo} {locale.currency(txnTotal,    grouping=True)} {lineAccount} "
+                    f"{description}: error creating Cheque {txnDate} {txnToAccount} {txnMemo} {locale.currency(txnTotal,    grouping=True)} {lineAccount} "
                     f"{lineMemo} {locale.currency(lineAmount, grouping=True)}"
                 )
 
@@ -259,86 +314,93 @@ def ProcessTransactions(
     transactions: list[dict],
     maxSplits: int | None,
 ) -> tuple[int, qb.IMsgSetResponse]:
+
     """Process the transaction data."""
     requestMsgSet = sessionManager.CreateMsgSetRequest("CA", 16, 0)
     requestMsgSet.Attributes.OnError = qb.constants.roeContinue
 
     count = 0
     for trans in transactions:
-        trnsDate = datetime.strptime(trans["transaction date"], "%Y-%m-%d %H:%M:%S.%f%z")
-        trnsMerch = trans["accounting vendor name"]
-        trnsTotal = locale.atof(trans["transaction subtotal dollars"])
-        trnsGlcode = trans["gl code id"]
-        trnsTax = locale.atof(trans["transaction tax dollars"])
-        trnsDesc = trans["description"]
+        with TransactionContext(trans, False):
+            trnsDate = ParseDate(trans, "transaction date", "%Y-%m-%d %H:%M:%S.%f%z")
+            trnsMerch = trans["accounting vendor name"]
+            trnsTotal = ParseNumber(trans, "transaction subtotal dollars")
+            trnsGlcode = trans["gl code id"]
+            trnsTax = ParseNumber(trans, "transaction tax dollars")
+            trnsDesc = trans["description"]
 
-        lineItems = []
-        # if the file has any transactions with splits...
-        if (not maxSplits) or trnsGlcode > "":
-            # if this particular transaction has no splits
-            lineItems.append({
-                        'description': trnsDesc,
-                        'total': trnsTotal,
-                        'tax': trnsTax,
-                        'glcode': trnsGlcode
-                    })
-        else:
-            # if this particular transaction has splits
-            for item in range(1, maxSplits + 1):
-                # is there another split
-                if trans.get(f"line item {item} gl code id", "") > "":
-                    # Find corresponding fields for this line item
-                    splitDesc = trans.get(f"line item {item} description", "")
-                    splitTotal = locale.atof(trans.get(f"line item {item} amount", 0))
-                    splitTax = locale.atof(trans.get(f"line item {item} tax Amount", 0))
-                    splitGLCode = trans.get(f"line item {item} gl code id", "")
+            lineItems = []
+            # if the file has any transactions with splits...
+            if (not maxSplits) or trnsGlcode > "":
+                # if this particular transaction has no splits
+                lineItems.append({
+                            'description': trnsDesc,
+                            'total': trnsTotal,
+                            'tax': trnsTax,
+                            'glcode': trnsGlcode
+                        })
+            else:
+                # if this particular transaction has splits
+                for item in range(1, maxSplits + 1):
+                    # is there another split
+                    if trans.get(f"line item {item} gl code id", "") > "":
+                        # Find corresponding fields for this line item
+                        splitDesc = trans.get(f"line item {item} description", "")
+                        splitTotal = ParseNumber(trans, f"line item {item} amount")
+                        splitTax = ParseNumber(trans, f"line item {item} tax amount")
+                        splitGLCode = trans.get(f"line item {item} gl code id", "")
 
-                    lineItems.append({
-                        'description': splitDesc,
-                        'total': splitTotal,
-                        'tax': splitTax,
-                        'glcode': splitGLCode
-                    })
+                        lineItems.append({
+                            'description': splitDesc,
+                            'total': splitTotal,
+                            'tax': splitTax,
+                            'glcode': splitGLCode
+                        })
 
-        if not lineItems:
-            Error("Transaction has no detectable amounts or splits.")
-            continue
+            if not lineItems:
+                Error(f"{DescribeTransaction(trans, False)}: transaction has no detectable amounts or splits.")
+                continue
 
-        # if this is a deposit
-        if trnsTotal < 0:
-            # trnsType = "DEPOSIT"
-            depAddRq = qb.IDepositAdd(requestMsgSet.AppendDepositAddRq())
-            depAddRq.DepositToAccountRef.FullName.SetValue("Float Financial")
-            depAddRq.TxnDate.SetValue(trnsDate)
-            depAddRq.Memo.SetValue(trnsDesc)
-            depLineAddRq: qb.IDepositLineAdd = depAddRq.DepositLineAddList.Append()
-            depositInfo = depLineAddRq.ORDepositLineAdd.DepositInfo
-            depositInfo.AccountRef.FullName.SetValue(trnsGlcode)
-            depositInfo.Amount.SetValue(-1 * trnsTotal)
-        else:
-            # trnsType = "CHEQUE"
-            chkAddRq = qb.ICheckAdd(requestMsgSet.AppendCheckAddRq())
-            chkAddRq.AccountRef.FullName.SetValue("Float Financial")
-            chkAddRq.IsToBePrinted.SetValue(False)
-            chkAddRq.TxnDate.SetValue(trnsDate)
-            chkAddRq.PayeeEntityRef.FullName.SetValue(trnsMerch)
-            chkAddRq.Memo.SetValue(trnsDesc)
+            # if this is a deposit
+            if trnsTotal < 0:
+                # trnsType = "DEPOSIT"
+                depAddRq = qb.IDepositAdd(requestMsgSet.AppendDepositAddRq())
+                depAddRq.DepositToAccountRef.FullName.SetValue("Float Financial")
+                depAddRq.TxnDate.SetValue(trnsDate)
+                depAddRq.Memo.SetValue(trnsDesc)
+                depLineAddRq: qb.IDepositLineAdd = depAddRq.DepositLineAddList.Append()
+                depositInfo = depLineAddRq.ORDepositLineAdd.DepositInfo
+                depositInfo.AccountRef.FullName.SetValue(trnsGlcode)
+                depositInfo.Amount.SetValue(-1 * trnsTotal)
+            else:
+                # trnsType = "CHEQUE"
+                chkAddRq = qb.ICheckAdd(requestMsgSet.AppendCheckAddRq())
+                chkAddRq.AccountRef.FullName.SetValue("Float Financial")
+                chkAddRq.IsToBePrinted.SetValue(False)
+                chkAddRq.TxnDate.SetValue(trnsDate)
+                chkAddRq.PayeeEntityRef.FullName.SetValue(trnsMerch)
+                chkAddRq.Memo.SetValue(trnsDesc)
 
-            for item in lineItems:
-                expAdd: qb.IExpenseLineAdd = chkAddRq.ExpenseLineAddList.Append()
-                expAdd.AccountRef.FullName.SetValue(item['glcode'])
-                expAdd.Amount.SetValue(item['total'])
-                expAdd.Memo.SetValue(item['description'])
+                for item in lineItems:
+                    expAdd: qb.IExpenseLineAdd = chkAddRq.ExpenseLineAddList.Append()
+                    expAdd.AccountRef.FullName.SetValue(item['glcode'])
+                    expAdd.Amount.SetValue(item['total'])
+                    expAdd.Memo.SetValue(item['description'])
 
-            if trnsTax != 0:
-                expAddT: qb.IExpenseLineAdd = chkAddRq.ExpenseLineAddList.Append()
-                expAddT.AccountRef.FullName.SetValue("GST Accounts Receivable")
-                expAddT.Amount.SetValue(trnsTax)
-                expAddT.Memo.SetValue("Half of the GST")
+                if trnsTax != 0:
+                    expAddT: qb.IExpenseLineAdd = chkAddRq.ExpenseLineAddList.Append()
+                    expAddT.AccountRef.FullName.SetValue("GST Accounts Receivable")
+                    expAddT.Amount.SetValue(trnsTax)
+                    expAddT.Memo.SetValue("Half of the GST")
 
-        count += 1
+            qb.IRequestList(requestMsgSet.RequestList).GetAt(count).SetRequestIDString(str(trans.line))
+            count += 1
 
-    respMsgSet = qb.IMsgSetResponse(sessionManager.DoRequests(requestMsgSet))
+    click.echo(f"Submitting {count} transaction(s) to QuickBooks...")
+    try:
+        respMsgSet = qb.IMsgSetResponse(sessionManager.DoRequests(requestMsgSet))
+    except Exception as e:
+        raise RuntimeError(f"QuickBooks submission failed: {e}. Some transactions may already have been imported; check QuickBooks before retrying.") from e
 
     return count, respMsgSet
 
@@ -352,40 +414,46 @@ def ProcessReimbursements(
 
     count = 0
     for trans in transactions:
-        trnsDate = datetime.strptime(trans["expense date"], "%d/%m/%Y")
+        with TransactionContext(trans, True):
+            trnsDate = ParseDate(trans, "expense date", "%d/%m/%Y")
 
-        trnsDesc = trans["description"].strip()
-        trnsMerch = trans["requester"]
-        trnsGlcode = trans["gl code id"]
+            trnsDesc = trans["description"].strip()
+            trnsMerch = trans["requester"]
+            trnsGlcode = trans["gl code id"]
 
-        try:
-            trnsAmount = locale.atof(trans.get("total", 0))
-            trnsSubtotal = locale.atof(trans.get("subtotal", 0))
-            trnsTax = locale.atof(trans.get("tax", 0))
-        except ValueError:
-            Error("Invalid number format in transaction.")
-            continue
+            try:
+                trnsAmount = ParseNumber(trans, "total")
+                trnsSubtotal = ParseNumber(trans, "subtotal")
+                trnsTax = ParseNumber(trans, "tax")
+            except ValueError as e:
+                Error(f"{DescribeTransaction(trans, True)}: {e}; transaction skipped.")
+                continue
 
-        # trnsType = "BILL"
-        billAddRq = qb.IBillAdd(requestMsgSet.AppendBillAddRq())
-        billAddRq.APAccountRef.FullName.SetValue("Accounts Payable")
-        billAddRq.TxnDate.SetValue(trnsDate)
-        billAddRq.VendorRef.FullName.SetValue(trnsMerch)
-        billAddRq.Memo.SetValue(trnsDesc)
+            # trnsType = "BILL"
+            billAddRq = qb.IBillAdd(requestMsgSet.AppendBillAddRq())
+            billAddRq.APAccountRef.FullName.SetValue("Accounts Payable")
+            billAddRq.TxnDate.SetValue(trnsDate)
+            billAddRq.VendorRef.FullName.SetValue(trnsMerch)
+            billAddRq.Memo.SetValue(trnsDesc)
 
-        expAdd: qb.IExpenseLineAdd = billAddRq.ExpenseLineAddList.Append()
-        expAdd.AccountRef.FullName.SetValue(trnsGlcode)
-        expAdd.Amount.SetValue(trnsSubtotal)
-        expAdd.Memo.SetValue(trnsDesc)
-        if trnsTax != 0:
-            expAddT: qb.IExpenseLineAdd = billAddRq.ExpenseLineAddList.Append()
-            expAddT.AccountRef.FullName.SetValue("GST Accounts Receivable")
-            expAddT.Amount.SetValue(trnsTax)
-            expAddT.Memo.SetValue("Half of the GST")
+            expAdd: qb.IExpenseLineAdd = billAddRq.ExpenseLineAddList.Append()
+            expAdd.AccountRef.FullName.SetValue(trnsGlcode)
+            expAdd.Amount.SetValue(trnsSubtotal)
+            expAdd.Memo.SetValue(trnsDesc)
+            if trnsTax != 0:
+                expAddT: qb.IExpenseLineAdd = billAddRq.ExpenseLineAddList.Append()
+                expAddT.AccountRef.FullName.SetValue("GST Accounts Receivable")
+                expAddT.Amount.SetValue(trnsTax)
+                expAddT.Memo.SetValue("Half of the GST")
 
-        count += 1
+            qb.IRequestList(requestMsgSet.RequestList).GetAt(count).SetRequestIDString(str(trans.line))
+            count += 1
 
-    respMsgSet = qb.IMsgSetResponse(sessionManager.DoRequests(requestMsgSet))
+    click.echo(f"Submitting {count} reimbursement(s) to QuickBooks...")
+    try:
+        respMsgSet = qb.IMsgSetResponse(sessionManager.DoRequests(requestMsgSet))
+    except Exception as e:
+        raise RuntimeError(f"QuickBooks submission failed: {e}. Some reimbursements may already have been imported; check QuickBooks before retrying.") from e
 
     return count, respMsgSet
 
@@ -394,13 +462,29 @@ def ProcessFile(inputFileName):
     """Main processing function that handles the CSV import to QB"""
     count = 0
     inputFilePath = Path(inputFileName)
+    submitted = False
 
     try:
-        with open(inputFilePath, "r", encoding="utf-8-sig") as inputFile:
+        click.echo(f"Reading CSV: {inputFileName}")
+        with open(inputFilePath, "r", encoding="utf-8-sig", newline="") as inputFile:
             csvReader = csv.DictReader(inputFile)
 
-            # load the full set of transactions into memory
-            transactions = [KeysLower(d) for d in list(csvReader)]
+            transactions = []
+            try:
+                for row in csvReader:
+                    line = csvReader.line_num
+                    if None in row:
+                        transaction = CSVTransaction(KeysLower({k: v for k, v in row.items() if k is not None}), line)
+                        description = DescribeTransaction(transaction, "report name" in transaction)
+                        raise ValueError(f"{description}: row has more fields than the header: {row[None]!r}")
+                    transactions.append(CSVTransaction(KeysLower(row), line))
+            except csv.Error as e:
+                raise ValueError(f"CSV format error at line {csvReader.reader.line_num}: {e}") from e
+
+        if not transactions:
+            Error("No transactions found in CSV")
+            return
+        click.echo(f"Read {len(transactions)} CSV row(s). Checking required columns...")
 
         if "report name" in transactions[0]:
             # this must be a reimbursement file
@@ -420,8 +504,10 @@ def ProcessFile(inputFileName):
 
         with qb.IQBSessionManager() as sessionManager:
             if not PreCheck(sessionManager, transactions, reimbursement, maxSplits):
+                click.echo("Pre-check failed; no transactions were submitted.", err=True)
                 return
 
+            click.echo("Pre-check passed. Preparing transactions...")
             if reimbursement:
                 count, respMsgSet = ProcessReimbursements(
                     sessionManager, transactions
@@ -430,18 +516,30 @@ def ProcessFile(inputFileName):
                 count, respMsgSet = ProcessTransactions(
                     sessionManager, transactions, maxSplits
                 )
+            submitted = True
 
         # if the response indicates success, prompt the user to delete input file
-        if WalkRs(respMsgSet):
-            click.echo(f"Conversion complete, processed {count} transactions from {inputFileName}")
+        if count < len(transactions):
+            click.echo(f"{len(transactions) - count} CSV row(s) were skipped; see errors above.", err=True)
+        click.echo("Checking QuickBooks responses...")
+        if WalkRs(respMsgSet, transactions, reimbursement):
+            click.echo(f"Processing finished, sent {count} transactions from {inputFileName} to QuickBooks.")
 
             if click.confirm("Would you like to delete the input file?"):
-                os.remove(inputFilePath) # delete the input file
+                try:
+                    os.remove(inputFilePath) # delete the input file
+                except OSError as e:
+                    Error(f"Import completed, but the input file could not be deleted: {e}")
+                else:
+                    click.echo("Input file deleted.")
         else:
             click.echo("Failed to import transactions to QuickBooks", err=True)
             
     except Exception as e:
-        Error(f"Failed to process {inputFileName}: {e}")
+        if submitted:
+            Error(f"QuickBooks was sent the transactions, but a later step failed: {e}. Check QuickBooks before retrying.")
+        else:
+            Error(f"Failed to process {inputFileName}: {e}")
 
 @click.command()
 @click.argument('input_file', type=click.Path(exists=True, dir_okay=False), required=False)
